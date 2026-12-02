@@ -9,15 +9,26 @@ import { useWebCameraStream } from '../useWebCameraStream';
 jest.mock('../WebCameraUtils', () => ({
   ...jest.requireActual('../WebCameraUtils'),
   getPreferredStreamDevice: jest.fn(),
+  getStreamDeviceById: jest.fn(),
+  findOtherCameraDeviceId: jest.fn(),
   syncTrackCapabilities: jest.fn(),
   stopMediaStream: jest.fn(),
   setVideoSource: jest.fn(),
 }));
 
-function createStream(id = 'stream-1'): MediaStream {
+function createStream(
+  id = 'stream-1',
+  { label = '', facingMode = 'user' }: { label?: string; facingMode?: string } = {}
+): MediaStream {
+  const track = {
+    label,
+    getSettings: () => (facingMode ? { deviceId: id, facingMode } : { deviceId: id }),
+  };
   return {
     id,
-    getTracks: () => [{ getSettings: () => ({ deviceId: id, facingMode: 'user' }) }],
+    active: true,
+    getTracks: () => [track],
+    getVideoTracks: () => [track],
   } as unknown as MediaStream;
 }
 
@@ -92,6 +103,98 @@ describe(useWebCameraStream, () => {
 
     expect(onMountError).toHaveBeenCalledTimes(1);
     expect(onCameraReady).not.toHaveBeenCalled();
+  });
+
+  it('selects the rear camera by label on initial mount and switches by deviceId when facingMode is unreported', async () => {
+    const frontStream = createStream('front', { label: 'Surface Camera Front', facingMode: '' });
+    const rearStream = createStream('rear', { label: 'Surface Camera Rear', facingMode: '' });
+    jest.mocked(Utils.getPreferredStreamDevice).mockResolvedValue(frontStream);
+    jest
+      .mocked(Utils.findOtherCameraDeviceId)
+      .mockResolvedValueOnce('rear')
+      .mockResolvedValueOnce('front');
+    jest
+      .mocked(Utils.getStreamDeviceById)
+      .mockResolvedValueOnce(rearStream)
+      .mockResolvedValueOnce(frontStream);
+
+    const video = createVideo(HTMLMediaElement.HAVE_ENOUGH_DATA);
+    const ref = { current: video };
+    const { result, rerender } = await renderHook(
+      ({ facing }: { facing: 'front' | 'back' }) => useWebCameraStream(ref, facing, {}, {}),
+      { initialProps: { facing: 'back' } }
+    );
+
+    await waitFor(() => {
+      expect(Utils.setVideoSource).toHaveBeenCalledWith(video, rearStream);
+    });
+    expect(result.current.type).toBe('back');
+    expect(Utils.stopMediaStream).toHaveBeenCalledWith(frontStream);
+
+    await act(async () => {
+      rerender({ facing: 'front' });
+    });
+
+    await waitFor(() => {
+      expect(Utils.setVideoSource).toHaveBeenCalledWith(video, frontStream);
+    });
+    expect(Utils.stopMediaStream).toHaveBeenCalledWith(rearStream);
+    expect(result.current.type).toBe('front');
+  });
+
+  it('stops a stream that finishes opening after unmount', async () => {
+    let resolveStream!: (stream: MediaStream) => void;
+    jest.mocked(Utils.getPreferredStreamDevice).mockReturnValue(
+      new Promise<MediaStream>((resolve) => {
+        resolveStream = resolve;
+      })
+    );
+
+    const video = createVideo(HTMLMediaElement.HAVE_ENOUGH_DATA);
+    const ref = { current: video };
+    const { unmount } = await renderHook(() => useWebCameraStream(ref, 'front', {}, {}));
+
+    unmount();
+
+    const lateStream = createStream('late');
+    await act(async () => {
+      resolveStream(lateStream);
+    });
+
+    expect(Utils.stopMediaStream).toHaveBeenCalledWith(lateStream);
+  });
+
+  it('applies a facing change requested while the camera is still starting', async () => {
+    let resolveFirst!: (stream: MediaStream) => void;
+    const backStream = createStream('back', { facingMode: 'environment' });
+    const frontStream = createStream('front', { facingMode: 'user' });
+    jest
+      .mocked(Utils.getPreferredStreamDevice)
+      .mockReturnValueOnce(
+        new Promise<MediaStream>((resolve) => {
+          resolveFirst = resolve;
+        })
+      )
+      .mockResolvedValueOnce(frontStream);
+
+    const video = createVideo(HTMLMediaElement.HAVE_ENOUGH_DATA);
+    const ref = { current: video };
+    const { rerender } = await renderHook(
+      ({ facing }: { facing: 'front' | 'back' }) => useWebCameraStream(ref, facing, {}, {}),
+      { initialProps: { facing: 'back' } }
+    );
+
+    await act(async () => {
+      rerender({ facing: 'front' });
+    });
+
+    await act(async () => {
+      resolveFirst(backStream);
+    });
+
+    await waitFor(() => {
+      expect(Utils.setVideoSource).toHaveBeenCalledWith(video, frontStream);
+    });
   });
 });
 

@@ -8,7 +8,13 @@ import type {
 } from '../Camera.types';
 /* eslint-env browser */
 import * as CapabilityUtils from './WebCapabilityUtils';
-import { CameraTypeToFacingMode, ImageTypeFormat, MinimumConstraints } from './WebConstants';
+import {
+  CameraTypeLabels,
+  CameraTypeToFacingMode,
+  FacingModeToCameraType,
+  ImageTypeFormat,
+  MinimumConstraints,
+} from './WebConstants';
 import { requestUserMediaAsync } from './WebUserMediaManager';
 
 interface ConstrainLongRange {
@@ -195,6 +201,75 @@ export async function getStreamDevice(
 ): Promise<MediaStream> {
   const constraints = getIdealConstraints(preferredCameraType, preferredWidth, preferredHeight);
   return requestUserMediaAsync(constraints);
+}
+
+/**
+ * Whether the label of a camera identifies it as the given camera type, e.g. "Microsoft Camera Rear".
+ */
+export function labelMatchesCameraType(label: string, cameraType: CameraType): boolean {
+  const lowerCaseLabel = label.toLowerCase();
+  return CameraTypeLabels[cameraType].some((part) => lowerCaseLabel.includes(part));
+}
+
+/**
+ * The camera type of a stream: from its `facingMode`, or for a camera that doesn't report it (e.g. on Windows)
+ * from its label, such as "Surface Camera Rear". `null` if neither tells.
+ */
+export function getStreamCameraType(stream: MediaStream): CameraType | null {
+  const track = stream.getVideoTracks?.()[0] ?? stream.getTracks?.()[0];
+  if (!track) {
+    return null;
+  }
+  const { facingMode } = track.getSettings();
+  if (facingMode) {
+    return FacingModeToCameraType[facingMode] ?? null;
+  }
+  if (labelMatchesCameraType(track.label, 'back')) {
+    return 'back';
+  }
+  return labelMatchesCameraType(track.label, 'front') ? 'front' : null;
+}
+
+/**
+ * Find a camera other than the given one, for when the browser can't select a camera by `facingMode`
+ * (e.g. on Windows, where camera drivers often don't report it).
+ * Prefers a camera whose label matches the preferred camera type. With `orNextCamera`, falls back to the
+ * next camera in order, so that every camera can be reached by toggling. Resolves to `null` if there is
+ * no such camera.
+ *
+ * @param preferredCameraType
+ * @param deviceId
+ * @param orNextCamera
+ */
+export async function findOtherCameraDeviceId(
+  preferredCameraType: CameraType,
+  deviceId: string,
+  orNextCamera: boolean
+): Promise<string | null> {
+  if (!navigator.mediaDevices?.enumerateDevices) {
+    return null;
+  }
+  const devices = await navigator.mediaDevices.enumerateDevices();
+  const cameras = devices.filter((device) => device.kind === 'videoinput' && device.deviceId);
+  const index = cameras.findIndex((camera) => camera.deviceId === deviceId);
+  const otherCameras = [...cameras.slice(index + 1), ...cameras.slice(0, Math.max(index, 0))];
+  const camera =
+    otherCameras.find((camera) => labelMatchesCameraType(camera.label, preferredCameraType)) ??
+    (orNextCamera ? otherCameras[0] : undefined);
+  return camera?.deviceId ?? null;
+}
+
+export async function getStreamDeviceById(deviceId: string): Promise<MediaStream> {
+  return await requestUserMediaAsync({ video: { deviceId: { exact: deviceId } } });
+}
+
+/**
+ * Whether a camera could not be started because the device is busy. Some devices can't run two cameras
+ * at once: opening one while another streams fails with `NotReadableError` ("Could not start video source").
+ */
+export function isCameraBusyError(error: unknown): boolean {
+  const name = (error as { name?: unknown } | null)?.name;
+  return name === 'NotReadableError' || name === 'AbortError';
 }
 
 export function isWebKit(): boolean {
