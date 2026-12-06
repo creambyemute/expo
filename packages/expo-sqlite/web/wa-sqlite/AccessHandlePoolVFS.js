@@ -90,7 +90,9 @@ export class AccessHandlePoolVFS extends FacadeVFS {
         } else {
           // Out of unassociated files. This can be fixed by calling
           // addCapacity() from the application.
-          throw new Error('cannot create file');
+          throw new Error(
+            `cannot create file: ${this.getSize()} of ${this.getCapacity()} files in use`
+          );
         }
       }
       if (!accessHandle) {
@@ -133,6 +135,9 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    */
   jRead(fileId, pData, iOffset) {
     const file = this.#mapIdToFile.get(fileId);
+    // SQLite keeps using a journal whose jOpen() failed inside a transaction.
+    // Here and below, report an I/O error for such a file instead of throwing.
+    if (!file) return VFS.SQLITE_IOERR_READ;
     const nBytes = file.accessHandle.read(pData.subarray(), { at: HEADER_OFFSET_DATA + iOffset });
     if (nBytes < pData.byteLength) {
       pData.fill(0, nBytes, pData.byteLength);
@@ -149,6 +154,7 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    */
   jWrite(fileId, pData, iOffset) {
     const file = this.#mapIdToFile.get(fileId);
+    if (!file) return VFS.SQLITE_IOERR_WRITE;
     const nBytes = file.accessHandle.write(pData.subarray(), { at: HEADER_OFFSET_DATA + iOffset });
     return nBytes === pData.byteLength ? VFS.SQLITE_OK : VFS.SQLITE_IOERR;
   }
@@ -160,6 +166,7 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    */
   jTruncate(fileId, iSize) {
     const file = this.#mapIdToFile.get(fileId);
+    if (!file) return VFS.SQLITE_IOERR_TRUNCATE;
     file.accessHandle.truncate(HEADER_OFFSET_DATA + iSize);
     return VFS.SQLITE_OK;
   }
@@ -171,6 +178,7 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    */
   jSync(fileId, flags) {
     const file = this.#mapIdToFile.get(fileId);
+    if (!file) return VFS.SQLITE_IOERR_FSYNC;
     file.accessHandle.flush();
     return VFS.SQLITE_OK;
   }
@@ -182,6 +190,7 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    */
   jFileSize(fileId, pSize64) {
     const file = this.#mapIdToFile.get(fileId);
+    if (!file) return VFS.SQLITE_IOERR_FSTAT;
     const size = file.accessHandle.getSize() - HEADER_OFFSET_DATA;
     pSize64.setBigInt64(0, BigInt(size), true);
     return VFS.SQLITE_OK;
@@ -277,6 +286,19 @@ export class AccessHandlePoolVFS extends FacadeVFS {
       this.#setAssociatedPath(accessHandle, '', 0);
     }
     return n;
+  }
+
+  /**
+   * Add files to the pool when fewer than minFree are unassociated.
+   * jOpen() cannot wait for new files, so call this before SQLite may
+   * need to create one.
+   * @param {number} minFree
+   * @returns {Promise<number>} the number of files added
+   */
+  async ensureFreeCapacity(minFree) {
+    const free = this.getCapacity() - this.getSize();
+    if (free >= minFree) return 0;
+    return this.addCapacity(Math.max(minFree - free, DEFAULT_CAPACITY));
   }
 
   /**

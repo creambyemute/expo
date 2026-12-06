@@ -12,6 +12,7 @@ import { AccessHandlePoolVFS } from './wa-sqlite/AccessHandlePoolVFS';
 import { MemoryVFS } from './wa-sqlite/MemoryVFS';
 import * as SQLite from './wa-sqlite/sqlite-api';
 import {
+  SQLITE_CANTOPEN,
   SQLITE_ROW,
   SQLITE_DONE,
   SQLITE_OK,
@@ -52,6 +53,12 @@ interface SessionEntity {
 
 const VFS_NAME_PERSISTENT = 'expo-sqlite';
 const VFS_NAME_MEMORY = 'expo-sqlite-memfs';
+/**
+ * Every database and every journal takes a file of the AccessHandlePoolVFS pool, and SQLite cannot wait for the
+ * pool to grow while it opens one. One request creates at most a database and its journal, or a few more files with
+ * ATTACH, so this many stay free before each request.
+ */
+const MIN_FREE_POOL_FILES = 4;
 
 const MAX_INT32 = 0x7fffffff;
 const MIN_INT32 = -0x80000000;
@@ -72,6 +79,14 @@ const databaseIdMap = new Map<number, DatabaseEntity>();
 const statementIdMap = new Map<number, StatementEntity>();
 const sessionIdMap = new Map<number, SessionEntity>();
 
+/**
+ * Requests run one after another. A request that waits for the file system (growing the pool, loading the VFS)
+ * would otherwise let the next one start, and their wa-sqlite calls would interleave on shared state.
+ */
+let requestQueue: Promise<unknown> = Promise.resolve();
+/** Why the last attempt to grow the pool failed, while the pool has fewer free files than it should. */
+let poolGrowthError: string | null = null;
+
 class SQLiteErrorException extends Error {}
 
 self.onmessage = async (
@@ -85,6 +100,7 @@ self.onmessage = async (
   }
   if (event.data.type === 'shutdown') {
     try {
+      await requestQueue;
       await wasmPromise?.catch(() => undefined);
       await vfsPromise?.catch(() => undefined);
       await _vfs?.close();
@@ -115,9 +131,12 @@ self.onmessage = async (
   let error: Error | null = null;
   try {
     const message = event.data as MessageTypeMap[typeof event.data.type];
-    result = await handleMessageImpl(message);
+    result = await enqueueRequest(async () => {
+      await ensureFreePoolFiles();
+      return handleMessageImpl(message);
+    });
   } catch (e) {
-    error = e instanceof Error ? e : new Error(String(e));
+    error = withPoolState(e instanceof Error ? e : new Error(String(e)));
   }
 
   const syncTrait = event.data.isSync
@@ -133,6 +152,38 @@ self.onmessage = async (
     syncTrait,
   });
 };
+
+function enqueueRequest<T>(run: () => Promise<T>): Promise<T> {
+  const result = requestQueue.then(run);
+  requestQueue = result.catch(() => undefined);
+  return result;
+}
+
+/** Grows the pool before a request, because the VFS cannot add files while SQLite opens one. */
+async function ensureFreePoolFiles(): Promise<void> {
+  const { vfs } = await maybeInitAsync();
+  try {
+    await vfs.ensureFreeCapacity(MIN_FREE_POOL_FILES);
+    poolGrowthError = null;
+  } catch (e) {
+    // The request may still find a free file. If it does not, its error names this cause.
+    poolGrowthError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    console.warn(`Failed to add files to the SQLite file pool: ${poolGrowthError}`);
+  }
+}
+
+/** A file the pool cannot hold fails with SQLITE_CANTOPEN. Add the state of the pool to such an error. */
+function withPoolState(error: Error): Error {
+  if (_vfs == null || (error as { code?: unknown }).code !== SQLITE_CANTOPEN) {
+    return error;
+  }
+  const state = [`${_vfs.getSize()} of ${_vfs.getCapacity()} pool files in use`];
+  if (poolGrowthError != null) {
+    state.push(`adding files failed: ${poolGrowthError}`);
+  }
+  error.message = `${error.message} (${state.join('; ')})`;
+  return error;
+}
 
 async function handleMessageImpl<T extends SQLiteWorkerMessageType>({
   type,
@@ -353,9 +404,18 @@ async function finalize(nativeStatementId: number): Promise<void> {
   if (!stmt) throw new Error(`Statement not found - nativeStatementId[${nativeStatementId}]`);
 
   statementIdMap.delete(nativeStatementId);
-  if ((await sqlite3.finalize(stmt.pointer)) !== SQLITE_OK) {
-    throw new Error('Error finalizing statement');
+  const result = await sqlite3.finalize(stmt.pointer);
+  if (result !== SQLITE_OK) {
+    // SQLite frees the statement anyway and returns the error of its last step. Report that error, as the native
+    // platforms do: a fixed text would hide it, e.g. behind runAsync(), which finalizes after a failed step.
+    throw new SQLite.SQLiteError(describeDatabaseError(stmt.databasePointer), result);
   }
+}
+
+function describeDatabaseError(pointer: DatabasePointer): string {
+  const code = _wasmModule.ccall('sqlite3_errcode', 'number', ['number'], [pointer]);
+  const message = _wasmModule.ccall('sqlite3_errmsg', 'string', ['number'], [pointer]);
+  return `Error code ${code}: ${message}`;
 }
 
 async function getAllRows(
