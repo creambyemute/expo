@@ -112,6 +112,7 @@ self.onmessage = async (
       _vfsMemory = null;
       wasmPromise = null;
       vfsPromise = null;
+      poolGrowthError = null;
       self.postMessage({ type: 'workerShutdown' });
     }
     return;
@@ -382,7 +383,10 @@ async function closeDatabase(nativeDatabaseId: number) {
 async function deleteDatabase(databasePath: string): Promise<void> {
   const { vfs } = await maybeInitAsync();
   if (databasePath !== ':memory:') {
-    vfs.jDelete(databasePath, 0 /* unused arg for AccessHandlePoolVFS */);
+    // The journal too, as the native platforms do: the pool keeps it, and it holds a pool file until deleted
+    for (const suffix of ['', '-journal', '-wal']) {
+      vfs.jDelete(databasePath + suffix, 0 /* unused arg for AccessHandlePoolVFS */);
+    }
   }
 }
 
