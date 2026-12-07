@@ -280,10 +280,21 @@ export class AccessHandlePoolVFS extends FacadeVFS {
     for (let i = 0; i < n; ++i) {
       const name = Math.random().toString(36).replace('0.', '');
       const handle = await this.#directoryHandle.getFileHandle(name, { create: true });
-      const accessHandle = await handle.createSyncAccessHandle();
-      this.#mapAccessHandleToName.set(accessHandle, name);
+      let accessHandle = null;
+      try {
+        accessHandle = await handle.createSyncAccessHandle();
+        this.#mapAccessHandleToName.set(accessHandle, name);
 
-      this.#setAssociatedPath(accessHandle, '', 0);
+        this.#setAssociatedPath(accessHandle, '', 0);
+      } catch (e) {
+        // Leave no file that the pool would count but cannot use, e.g. when
+        // the storage quota has no room for its header.
+        this.#mapAccessHandleToName.delete(accessHandle);
+        this.#availableAccessHandles.delete(accessHandle);
+        accessHandle?.close();
+        await this.#directoryHandle.removeEntry(name).catch(() => {});
+        throw e;
+      }
     }
     return n;
   }
@@ -296,7 +307,7 @@ export class AccessHandlePoolVFS extends FacadeVFS {
    * @returns {Promise<number>} the number of files added
    */
   async ensureFreeCapacity(minFree) {
-    const free = this.getCapacity() - this.getSize();
+    const free = this.#availableAccessHandles.size;
     if (free >= minFree) return 0;
     return this.addCapacity(Math.max(minFree - free, DEFAULT_CAPACITY));
   }

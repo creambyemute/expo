@@ -11,6 +11,7 @@ const describeWeb = typeof window !== 'undefined' ? describe : describe.skip;
 /** An OPFS directory in memory: files with sync access handles, as the pool uses them. */
 function mockOriginPrivateFileSystem() {
   const files = new Map<string, Uint8Array>();
+  const storage = { files, quotaExceeded: false };
   const createSyncAccessHandle = async (name: string) => ({
     read(buffer: ArrayBufferView, { at }: { at: number }) {
       const target = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
@@ -19,6 +20,9 @@ function mockOriginPrivateFileSystem() {
       return source.byteLength;
     },
     write(buffer: ArrayBufferView, { at }: { at: number }) {
+      if (storage.quotaExceeded) {
+        throw new DOMException('The quota has been exceeded.', 'QuotaExceededError');
+      }
       const source = new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength);
       let data = files.get(name) ?? new Uint8Array();
       if (data.byteLength < at + source.byteLength) {
@@ -53,6 +57,9 @@ function mockOriginPrivateFileSystem() {
       if (!files.has(name)) files.set(name, new Uint8Array());
       return fileHandle(name);
     },
+    async removeEntry(name: string) {
+      files.delete(name);
+    },
   };
   Object.defineProperty(globalThis.navigator, 'storage', {
     configurable: true,
@@ -62,6 +69,7 @@ function mockOriginPrivateFileSystem() {
       }),
     },
   });
+  return storage;
 }
 
 const CREATE_MAIN_DB = VFS.SQLITE_OPEN_CREATE | VFS.SQLITE_OPEN_READWRITE | VFS.SQLITE_OPEN_MAIN_DB;
@@ -132,6 +140,24 @@ describeWeb('AccessHandlePoolVFS', () => {
     expect(openFile(vfs, '/db-7', 7)).toBe(VFS.SQLITE_OK);
     // Enough files are free now: nothing to add
     await expect(vfs.ensureFreeCapacity(4)).resolves.toBe(0);
+    expect(vfs.getCapacity()).toBe(12);
+  });
+
+  it('should leave the pool as it was when adding a file fails', async () => {
+    const storage = mockOriginPrivateFileSystem();
+    const vfs = await AccessHandlePoolVFS.create('expo-sqlite', {});
+    for (let i = 1; i <= 3; i++) {
+      expect(openFile(vfs, `/db-${i}`, i)).toBe(VFS.SQLITE_OK);
+    }
+    storage.quotaExceeded = true;
+
+    await expect(vfs.ensureFreeCapacity(4)).rejects.toThrow('The quota has been exceeded.');
+
+    expect(vfs.getCapacity()).toBe(6);
+    expect(storage.files.size).toBe(6);
+    // The next call tries again, and succeeds once there is room
+    storage.quotaExceeded = false;
+    await expect(vfs.ensureFreeCapacity(4)).resolves.toBe(6);
     expect(vfs.getCapacity()).toBe(12);
   });
 

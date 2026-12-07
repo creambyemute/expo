@@ -133,10 +133,15 @@ self.onmessage = async (
     const message = event.data as MessageTypeMap[typeof event.data.type];
     result = await enqueueRequest(async () => {
       await ensureFreePoolFiles();
-      return handleMessageImpl(message);
+      try {
+        return await handleMessageImpl(message);
+      } catch (e) {
+        // Still in the queue: the next request cannot have changed the pool yet
+        throw withPoolState(e instanceof Error ? e : new Error(String(e)));
+      }
     });
   } catch (e) {
-    error = withPoolState(e instanceof Error ? e : new Error(String(e)));
+    error = e instanceof Error ? e : new Error(String(e));
   }
 
   const syncTrait = event.data.isSync
@@ -166,9 +171,13 @@ async function ensureFreePoolFiles(): Promise<void> {
     await vfs.ensureFreeCapacity(MIN_FREE_POOL_FILES);
     poolGrowthError = null;
   } catch (e) {
-    // The request may still find a free file. If it does not, its error names this cause.
-    poolGrowthError = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
-    console.warn(`Failed to add files to the SQLite file pool: ${poolGrowthError}`);
+    // The request may still find a free file. If it does not, its error names this cause. Each request tries again
+    // while too few files are free; the warning comes once per cause.
+    const reason = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+    if (reason !== poolGrowthError) {
+      console.warn(`Failed to add files to the SQLite file pool: ${reason}`);
+    }
+    poolGrowthError = reason;
   }
 }
 
